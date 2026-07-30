@@ -1,0 +1,1 @@
+print("Hello CORIMARU! My fertilizer system journey starts now.")
