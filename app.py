@@ -5,17 +5,20 @@ import sqlite3
 import requests
 from werkzeug.security import check_password_hash, generate_password_hash
 from stage_diagnosis import get_criteria_for_stage, diagnose
+
 app = Flask(__name__)
 app.secret_key = "corimaru-dev-secret-key"  # temporary, for learning only
 
 model = joblib.load("fertilizer_model.pkl")
 stage_map = {"vegetative": 0, "tillering": 1, "flowering": 2}
 water_level_map = {"low": 0, "medium": 1, "high": 2}
+season_map = {"A": 0, "B": 1}
 feature_labels = {
     "growth_stage_code": "Growth Stage",
     "rainfall_mm": "Rainfall",
     "soil_ph": "Soil pH",
     "water_level_code": "Water Level",
+    "season_code": "Season",
 }
 
 DISTRICT = "Bugesera"
@@ -65,8 +68,6 @@ def navbar(username, role):
 
 
 def get_weather_data(latitude, longitude):
-    """Fetches live rainfall and temperature for ANY given coordinates.
-    This genuinely works for any location on Earth, not just Bugesera."""
     url = "https://api.open-meteo.com/v1/forecast"
     params = {
         "latitude": latitude, "longitude": longitude,
@@ -94,60 +95,77 @@ def get_weather_data(latitude, longitude):
                 "daily_values": [0]*7, "latest_temp": None}
 
 
-def get_latest_soil_update():
-    """Checks for the most recent soil information update, if any exists."""
-    connection = sqlite3.connect("corimaru.db")
-    cursor = connection.cursor()
-    cursor.execute("SELECT soil_ph, soil_moisture, recorded_at FROM sensor_readings ORDER BY id DESC LIMIT 1")
-    row = cursor.fetchone()
-    connection.close()
-    if row is None:
+def get_soilgrids_ph(latitude, longitude):
+    """Fetches REAL, live soil pH for any coordinates on Earth from ISRIC
+    SoilGrids (rest.isric.org) - a genuine international soil science
+    database built from over 230,000 real soil samples worldwide.
+    Returns None if the service is unavailable (it is a beta API and
+    can experience downtime), so the caller can fall back gracefully."""
+    url = "https://rest.isric.org/soilgrids/v2.0/properties/query"
+    params = {
+        "lon": longitude, "lat": latitude,
+        "property": "phh2o", "depth": "0-5cm", "value": "mean",
+    }
+    try:
+        response = requests.get(url, params=params, timeout=8)
+        if response.status_code != 200:
+            print("SoilGrids API returned status:", response.status_code)
+            return None
+        data = response.json()
+        layers = data.get("properties", {}).get("layers", [])
+        for layer in layers:
+            if layer.get("name") == "phh2o":
+                depths = layer.get("depths", [])
+                if depths:
+                    ph_x10 = depths[0]["values"]["mean"]
+                    if ph_x10 is not None:
+                        return round(ph_x10 / 10, 2)  # SoilGrids returns pH * 10
         return None
-    return {"soil_ph": row[0], "soil_moisture": row[1], "recorded_at": row[2]}
+    except Exception as e:
+        print("SoilGrids API error, will fall back:", e)
+        return None
 
 
-def get_soil_info_bugesera():
-    """Returns soil info for Bugesera specifically. Prefers a Soil Information
-    Update if one has been received; falls back to the Soil Database (the
-    static district value) if no update is available yet."""
-    update = get_latest_soil_update()
-
+def get_soil_info(latitude, longitude, is_bugesera):
+    """Determines soil pH using a 2-tier priority, clearly labeled:
+    1. ISRIC SoilGrids - a real, live, global soil science database,
+       queried for the exact clicked coordinates.
+    2. Local fallback - our stored Bugesera value, or a generic estimate
+       for locations outside Bugesera, used only if SoilGrids is
+       temporarily unavailable."""
     connection = sqlite3.connect("corimaru.db")
     cursor = connection.cursor()
     cursor.execute("SELECT average_ph, soil_type, fertility_status FROM soil_data WHERE district = ?", (DISTRICT,))
     row = cursor.fetchone()
     connection.close()
+    static_soil_type = row[1] if row else "Sandy loam (marshland)"
+    static_fertility = row[2] if row else "Moderate"
+    static_ph = row[0] if row else 5.8
 
-    static_soil_type = row[1] if row else "Unknown"
-    static_fertility = row[2] if row else "Unknown"
-
-    if update is not None:
+    soilgrids_ph = get_soilgrids_ph(latitude, longitude)
+    if soilgrids_ph is not None:
         return {
-            "ph": update["soil_ph"], "soil_type": static_soil_type, "fertility_status": static_fertility,
-            "source": "Soil Information Update", "recorded_at": update["recorded_at"], "moisture": update["soil_moisture"],
+            "ph": soilgrids_ph,
+            "soil_type": static_soil_type if is_bugesera else "Not in local database (see live pH source)",
+            "fertility_status": static_fertility if is_bugesera else "Not available",
+            "source": "ISRIC SoilGrids (Live Global Soil Database)",
+        }
+
+    if is_bugesera:
+        return {
+            "ph": static_ph, "soil_type": static_soil_type, "fertility_status": static_fertility,
+            "source": "Soil Database (fallback - ISRIC temporarily unavailable)",
         }
     else:
         return {
-            "ph": row[0] if row else None, "soil_type": static_soil_type, "fertility_status": static_fertility,
-            "source": "Soil Database", "recorded_at": None, "moisture": None,
+            "ph": 6.0, "soil_type": "Not available for this location",
+            "fertility_status": "Not available for this location",
+            "source": "Generic Rwanda Average (fallback - ISRIC temporarily unavailable)",
         }
 
 
-def get_soil_info_generic():
-    """Returns a clearly-labeled generic soil estimate for locations outside
-    Bugesera, where no real district-level soil record exists in this system."""
-    return {
-        "ph": 6.0,
-        "soil_type": "Not available for this location",
-        "fertility_status": "Not available for this location",
-        "source": "Generic Rwanda Average (no specific record for this location)",
-        "recorded_at": None,
-        "moisture": None,
-    }
-
-
 def get_feature_importance():
-    columns = ["growth_stage_code", "rainfall_mm", "soil_ph", "water_level_code"]
+    columns = ["growth_stage_code", "rainfall_mm", "soil_ph", "water_level_code", "season_code"]
     importances = model.feature_importances_
     results = []
     for col, imp in zip(columns, importances):
@@ -310,10 +328,10 @@ MAP_FORM_PAGE = """
             <h5 class="mb-1">Rwanda Map &mdash; CORIMARU, Bugesera District</h5>
             <p class="text-muted mb-2">
                 Click <strong>anywhere on the map</strong> to get a fertilizer recommendation for that location.
-                Bugesera District is highlighted in green and uses real stored soil data; other locations use
-                live weather for that exact spot plus a generic soil estimate.
+                Soil pH is fetched live from ISRIC SoilGrids (a real global soil database) for the exact spot
+                clicked, with local records used as a backup if that service is temporarily unavailable.
             </p>
-<p class="mb-2"><a href="/diagnose" class="btn btn-outline-warning btn-sm">My crop looks stunted — diagnose symptoms</a></p>
+            <p class="mb-2"><a href="/diagnose" class="btn btn-outline-warning btn-sm">My crop looks stunted (CORIMARU/Bugesera) &mdash; diagnose symptoms</a></p>
             <div id="map"></div>
         </div>
     </div>
@@ -352,14 +370,14 @@ MAP_FORM_PAGE = """
                                 <option value="high">High</option>
                             </select>
                         </div>
-
-<div class="mb-3">
-    <label class="form-label">Season</label>
-    <select name="season" class="form-select" required>
-        <option value="A">Season A (Sept–Feb)</option>
-        <option value="B">Season B (Feb–June)</option>
-    </select>
-</div>                    </div>
+                        <div class="mb-3">
+                            <label class="form-label">Season</label>
+                            <select name="season" class="form-select" required>
+                                <option value="A">Season A (Sept&ndash;Feb)</option>
+                                <option value="B">Season B (Feb&ndash;June)</option>
+                            </select>
+                        </div>
+                    </div>
                     <div class="modal-footer">
                         <button type="submit" class="btn btn-success w-100">Get Recommendation</button>
                     </div>
@@ -371,9 +389,8 @@ MAP_FORM_PAGE = """
     <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"></script>
     <script>
         const bugeseraShape = """ + BUGESERA_GEOJSON + """;
-        const bugeseraRing = bugeseraShape.features[0].geometry.coordinates[0]; // array of [lng, lat]
+        const bugeseraRing = bugeseraShape.features[0].geometry.coordinates[0];
 
-        // Standard ray-casting point-in-polygon test.
         function pointInPolygon(lng, lat, ring) {
             let inside = false;
             for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
@@ -407,22 +424,15 @@ MAP_FORM_PAGE = """
 
         function openRecommendationFor(lat, lng) {
             const inside = pointInPolygon(lng, lat, bugeseraRing);
-
             document.getElementById('clickedLat').value = lat;
             document.getElementById('clickedLng').value = lng;
             document.getElementById('isBugesera').value = inside ? "yes" : "no";
 
             const infoBox = document.getElementById('locationInfo');
-            if (inside) {
-                infoBox.className = "alert alert-success py-2 small";
-                infoBox.innerHTML = "<strong>Location:</strong> " + lat.toFixed(4) + ", " + lng.toFixed(4) +
-                    "<br><strong>Inside Bugesera District</strong> &mdash; will use CORIMARU's real soil data.";
-            } else {
-                infoBox.className = "alert alert-warning py-2 small";
-                infoBox.innerHTML = "<strong>Location:</strong> " + lat.toFixed(4) + ", " + lng.toFixed(4) +
-                    "<br><strong>Outside Bugesera District</strong> &mdash; will use live weather for this exact spot, " +
-                    "plus a generic soil estimate (no specific record exists for this location).";
-            }
+            infoBox.className = "alert alert-secondary py-2 small";
+            infoBox.innerHTML = "<strong>Location:</strong> " + lat.toFixed(4) + ", " + lng.toFixed(4) +
+                (inside ? " (inside Bugesera District)" : " (outside Bugesera District)") +
+                "<br>Soil pH will be fetched live from ISRIC SoilGrids for this exact spot.";
 
             const modal = new bootstrap.Modal(document.getElementById('recommendModal'));
             modal.show();
@@ -454,22 +464,16 @@ RESULT_PAGE = """
         <div class="card p-4 mx-auto mb-4" style="max-width: 700px;">
             <h5 class="mb-3">{{ location_label }} &mdash; Live Weather &amp; Soil Snapshot</h5>
 
-            {% if soil_source == "Soil Information Update" %}
+            {% if soil_source == "ISRIC SoilGrids (Live Global Soil Database)" %}
             <div class="alert alert-success py-2 mb-3">
-                <strong>Soil pH source: Soil Information Update</strong><br>
-                Reading recorded at: {{ soil_recorded_at }}
-                {% if soil_moisture %} &nbsp;|&nbsp; Soil moisture: {{ soil_moisture }}%{% endif %}
-            </div>
-            {% elif soil_source == "Soil Database" %}
-            <div class="alert alert-warning py-2 mb-3">
-                <strong>Soil pH source: Soil Database</strong><br>
-                No soil information update has been received yet; using Bugesera's stored soil database value.
+                <strong>Soil pH source: ISRIC SoilGrids (Live Global Soil Database)</strong><br>
+                Fetched live for coordinates {{ clicked_lat }}, {{ clicked_lng }} from a real international
+                soil science database (rest.isric.org), built from over 230,000 real soil samples worldwide.
             </div>
             {% else %}
-            <div class="alert alert-secondary py-2 mb-3">
+            <div class="alert alert-warning py-2 mb-3">
                 <strong>Soil pH source: {{ soil_source }}</strong><br>
-                This location is outside Bugesera District, so no specific soil record exists in this system yet.
-                Weather data above is genuinely live for this exact location.
+                ISRIC SoilGrids was unavailable for this request, so a stored/estimated value was used instead.
             </div>
             {% endif %}
 
@@ -519,8 +523,8 @@ RESULT_PAGE = """
         <div class="card p-4 mx-auto mb-4" style="max-width: 700px;">
             <h4>Recommendation for {{ farmer_name }}</h4>
             <p><strong>Growth stage:</strong> {{ growth_stage }}</p>
-<p><strong>Water level:</strong> {{ water_level | capitalize }}</p>
-<p><strong>Season:</strong> Season {{ season }}</p>
+            <p><strong>Water level:</strong> {{ water_level | capitalize }}</p>
+            <p><strong>Season:</strong> Season {{ season }}</p>
             <div class="alert alert-success text-center fs-5">
                 Recommended fertilizer: <strong>{{ fertilizer }}</strong>
             </div>
@@ -704,7 +708,7 @@ ADMIN_DASHBOARD = """
             </table>
         </div>
 
-        <h5>Soil Database</h5>
+        <h5>Soil Database (Local Fallback Values)</h5>
         <div class="table-responsive mb-4">
             <table class="table table-striped table-bordered table-hover bg-white">
                 <thead class="table-success"><tr><th>District</th><th>Soil Type</th><th>Average pH</th><th>Fertility Status</th></tr></thead>
@@ -715,26 +719,11 @@ ADMIN_DASHBOARD = """
                 </tbody>
             </table>
         </div>
-
-        <h5>Soil Information Updates</h5>
-        <p class="text-muted small">Most recent soil information updates received, newest first.</p>
-        <div class="table-responsive mb-4">
-            <table class="table table-striped table-bordered table-hover bg-white">
-                <thead class="table-success"><tr><th>ID</th><th>Soil pH</th><th>Soil Moisture (%)</th><th>Recorded At</th></tr></thead>
-                <tbody>
-                    {% for row in sensor_readings %}
-                    <tr><td>{{ row[0] }}</td><td>{{ row[1] }}</td><td>{{ row[2] }}</td><td>{{ row[3] }}</td></tr>
-                    {% endfor %}
-                    {% if sensor_readings|length == 0 %}
-                    <tr><td colspan="4" class="text-center text-muted">No updates received yet.</td></tr>
-                    {% endif %}
-                </tbody>
-            </table>
-        </div>
     </div>
 </body>
 </html>
 """
+
 DIAGNOSE_START_PAGE = """
 <!DOCTYPE html>
 <html>
@@ -743,8 +732,9 @@ DIAGNOSE_START_PAGE = """
     """ + "{{ navbar_html | safe }}" + """
     <div class="container">
         <div class="card p-4 mx-auto" style="max-width: 500px;">
-            <h5 class="mb-3">Diagnose a Stunted Crop</h5>
+            <h5 class="mb-3">Diagnose a Stunted Crop &mdash; CORIMARU / Bugesera District</h5>
             <p class="text-muted small">
+                This tool is calibrated specifically for CORIMARU's rice fields in Bugesera District.
                 If your rice isn't growing as expected for its stage, select the stage below
                 and we'll ask what symptoms you're seeing to suggest a fertilizer.
             </p>
@@ -759,6 +749,13 @@ DIAGNOSE_START_PAGE = """
                         <option value="vegetative">Vegetative</option>
                         <option value="tillering">Tillering</option>
                         <option value="flowering">Flowering</option>
+                    </select>
+                </div>
+                <div class="mb-3">
+                    <label class="form-label">Season</label>
+                    <select name="season" class="form-select" required>
+                        <option value="A">Season A (Sept&ndash;Feb)</option>
+                        <option value="B">Season B (Feb&ndash;June)</option>
                     </select>
                 </div>
                 <button type="submit" class="btn btn-success w-100">Continue</button>
@@ -777,12 +774,12 @@ DIAGNOSE_CHECKLIST_PAGE = """
     """ + "{{ navbar_html | safe }}" + """
     <div class="container">
         <div class="card p-4 mx-auto" style="max-width: 600px;">
-            <h5 class="mb-3">Diagnosis for {{ farmer_name }} &mdash; {{ stage | capitalize }} Stage &mdash; Season {{ season }}</h5>
+            <h5 class="mb-3">Diagnosis for {{ farmer_name }} (CORIMARU, Bugesera) &mdash; {{ stage | capitalize }} Stage &mdash; Season {{ season }}</h5>
             <p class="text-muted small">Tick everything you observe on the crop. Leave all unticked if it looks healthy.</p>
             <form method="POST" action="/diagnose/submit">
                 <input type="hidden" name="farmer_name" value="{{ farmer_name }}">
                 <input type="hidden" name="stage" value="{{ stage }}">
-<input type="hidden" name="season" value="{{ season }}">
+                <input type="hidden" name="season" value="{{ season }}">
                 {% for c in criteria %}
                 <div class="form-check mb-2">
                     <input class="form-check-input" type="checkbox" name="criteria_ids" value="{{ c[0] }}" id="c{{ c[0] }}">
@@ -821,7 +818,7 @@ DIAGNOSE_RESULT_PAGE = """
                 <span class="fs-6">{{ recommendations[0].quantity_kg_per_ha }} kg/ha</span>
             </div>
             <p class="text-muted small">{{ recommendations[0].application_notes }}</p>
-{% if recommendations[0].season_notes %}<p class="text-muted small fst-italic">{{ recommendations[0].season_notes }}</p>{% endif %}
+            {% if recommendations[0].season_notes %}<p class="text-muted small fst-italic">{{ recommendations[0].season_notes }}</p>{% endif %}
             {% else %}
             <div class="alert alert-warning">
                 Symptoms point to more than one possible deficiency. Review both options below with an agronomist if unsure.
@@ -831,7 +828,7 @@ DIAGNOSE_RESULT_PAGE = """
                 <strong>{{ r.deficiency_type }} deficiency</strong>
                 <div>Fertilizer: {{ r.fertilizer_recommended }} &mdash; {{ r.quantity_kg_per_ha }} kg/ha</div>
                 <div class="text-muted small">{{ r.application_notes }}</div>
-{% if r.season_notes %}<div class="text-muted small fst-italic">{{ r.season_notes }}</div>{% endif %}
+                {% if r.season_notes %}<div class="text-muted small fst-italic">{{ r.season_notes }}</div>{% endif %}
             </div>
             {% endfor %}
             {% endif %}
@@ -842,6 +839,7 @@ DIAGNOSE_RESULT_PAGE = """
 </body>
 </html>
 """
+
 # ---------- Routes ----------
 
 @app.route("/login", methods=["GET", "POST"])
@@ -979,10 +977,8 @@ def home():
         users = cursor.fetchall()
         cursor.execute("SELECT district, soil_type, average_ph, fertility_status FROM soil_data ORDER BY district")
         soil_data = cursor.fetchall()
-        cursor.execute("SELECT id, soil_ph, soil_moisture, recorded_at FROM sensor_readings ORDER BY id DESC LIMIT 20")
-        sensor_readings = cursor.fetchall()
         connection.close()
-        return render_template_string(ADMIN_DASHBOARD, navbar_html=nav, users=users, soil_data=soil_data, sensor_readings=sensor_readings)
+        return render_template_string(ADMIN_DASHBOARD, navbar_html=nav, users=users, soil_data=soil_data)
     else:
         return "Unknown role."
 
@@ -1018,9 +1014,7 @@ def diagnose_submit():
     stage = request.form.get("stage", "vegetative")
     season = request.form.get("season", "A")
     criteria_ids = [int(cid) for cid in request.form.getlist("criteria_ids")]
-
     result = diagnose(stage, criteria_ids, season=season)
-
     nav = navbar(session["username"], session["role"])
     return render_template_string(
         DIAGNOSE_RESULT_PAGE, navbar_html=nav,
@@ -1030,6 +1024,7 @@ def diagnose_submit():
         recommendations=result.get("recommendations", [])
     )
 
+
 @app.route("/recommend", methods=["POST"])
 def recommend():
     if "username" not in session or session["role"] != "farmer":
@@ -1038,29 +1033,24 @@ def recommend():
     farmer_name = request.form["farmer_name"]
     growth_stage = request.form["growth_stage"]
     water_level = request.form["water_level"]
-    season = request.form.get("season", "A")
-
+    season = request.form["season"]
     clicked_lat = float(request.form.get("clicked_lat", MWOGO_LAT))
     clicked_lng = float(request.form.get("clicked_lng", MWOGO_LON))
     is_bugesera = request.form.get("is_bugesera", "yes") == "yes"
 
     weather = get_weather_data(clicked_lat, clicked_lng)
-
-    if is_bugesera:
-        soil = get_soil_info_bugesera()
-        location_label = "Bugesera District (CORIMARU)"
-    else:
-        soil = get_soil_info_generic()
-        location_label = f"Custom location ({clicked_lat:.4f}, {clicked_lng:.4f})"
+    soil = get_soil_info(clicked_lat, clicked_lng, is_bugesera)
+    location_label = "Bugesera District (CORIMARU)" if is_bugesera else f"Custom location ({clicked_lat:.4f}, {clicked_lng:.4f})"
 
     rainfall = weather["total_rainfall"]
     soil_ph = soil["ph"]
     stage_code = stage_map[growth_stage]
     water_level_code = water_level_map[water_level]
+    season_code = season_map[season]
 
     input_data = pd.DataFrame(
-        [[stage_code, rainfall, soil_ph, water_level_code]],
-        columns=["growth_stage_code", "rainfall_mm", "soil_ph", "water_level_code"]
+        [[stage_code, rainfall, soil_ph, water_level_code, season_code]],
+        columns=["growth_stage_code", "rainfall_mm", "soil_ph", "water_level_code", "season_code"]
     )
     prediction = model.predict(input_data)
     fertilizer = prediction[0]
@@ -1074,7 +1064,7 @@ def recommend():
     connection = sqlite3.connect("corimaru.db")
     cursor = connection.cursor()
     cursor.execute("""
-      INSERT INTO recommendations (farmer_name, growth_stage, rainfall_mm, soil_ph, fertilizer_recommended, water_level, season)
+        INSERT INTO recommendations (farmer_name, growth_stage, rainfall_mm, soil_ph, fertilizer_recommended, water_level, season)
         VALUES (?, ?, ?, ?, ?, ?, ?)
     """, (farmer_name, growth_stage, rainfall, soil_ph, fertilizer, water_level, season))
     connection.commit()
@@ -1085,13 +1075,14 @@ def recommend():
     return render_template_string(
         RESULT_PAGE, navbar_html=nav, farmer_name=farmer_name, growth_stage=growth_stage,
         water_level=water_level, season=season, location_label=location_label,
+        clicked_lat=round(clicked_lat, 4), clicked_lng=round(clicked_lng, 4),
         rainfall=rainfall, soil_ph=soil_ph, soil_type=soil["soil_type"],
         fertility_status=soil["fertility_status"], latest_temp=weather["latest_temp"],
         daily_labels=weather["daily_labels"], daily_values=weather["daily_values"],
         fertilizer=fertilizer, recommendation_id=new_recommendation_id,
         importance_labels=importance_labels, importance_values=importance_values,
         top_factor_label=top_factor_label, top_factor_percent=top_factor_percent,
-        soil_source=soil["source"], soil_recorded_at=soil["recorded_at"], soil_moisture=soil["moisture"]
+        soil_source=soil["source"]
     )
 
 
@@ -1113,30 +1104,6 @@ def feedback():
     connection.close()
     nav = navbar(session["username"], session["role"])
     return render_template_string(FEEDBACK_THANKS_PAGE, navbar_html=nav, farmer_name=farmer_name)
-
-
-@app.route("/api/sensor-data", methods=["POST"])
-def receive_soil_update():
-    """Endpoint that receives soil information updates.
-    No login required, since an external update source cannot log in through a browser."""
-    data = request.get_json(force=True)
-    soil_ph = data.get("soil_ph")
-    soil_moisture = data.get("soil_moisture")
-    recorded_at = data.get("recorded_at")
-
-    if soil_ph is None:
-        return jsonify({"error": "soil_ph is required"}), 400
-
-    connection = sqlite3.connect("corimaru.db")
-    cursor = connection.cursor()
-    cursor.execute("""
-        INSERT INTO sensor_readings (soil_ph, soil_moisture, recorded_at)
-        VALUES (?, ?, ?)
-    """, (soil_ph, soil_moisture, recorded_at))
-    connection.commit()
-    connection.close()
-
-    return jsonify({"status": "ok", "message": "Update recorded"}), 201
 
 
 if __name__ == "__main__":

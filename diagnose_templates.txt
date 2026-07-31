@@ -1,0 +1,109 @@
+﻿DIAGNOSE_START_PAGE = """
+<!DOCTYPE html>
+<html>
+<head><title>Diagnose Stunted Crop</title>""" + HEAD_ASSETS + """</head>
+<body>
+    """ + "{{ navbar_html | safe }}" + """
+    <div class="container">
+        <div class="card p-4 mx-auto" style="max-width: 500px;">
+            <h5 class="mb-3">Diagnose a Stunted Crop</h5>
+            <p class="text-muted small">
+                If your rice isn't growing as expected for its stage, select the stage below
+                and we'll ask what symptoms you're seeing to suggest a fertilizer.
+            </p>
+            <form method="GET" action="/diagnose/checklist">
+                <div class="mb-3">
+                    <label class="form-label">Farmer name</label>
+                    <input type="text" name="farmer_name" class="form-control" required>
+                </div>
+                <div class="mb-3">
+                    <label class="form-label">Growth stage</label>
+                    <select name="stage" class="form-select" required>
+                        <option value="vegetative">Vegetative</option>
+                        <option value="tillering">Tillering</option>
+                        <option value="flowering">Flowering</option>
+                    </select>
+                </div>
+                <button type="submit" class="btn btn-success w-100">Continue</button>
+            </form>
+        </div>
+    </div>
+</body>
+</html>
+"""
+
+DIAGNOSE_CHECKLIST_PAGE = """
+<!DOCTYPE html>
+<html>
+<head><title>Symptom Checklist</title>""" + HEAD_ASSETS + """</head>
+<body>
+    """ + "{{ navbar_html | safe }}" + """
+    <div class="container">
+        <div class="card p-4 mx-auto" style="max-width: 600px;">
+            <h5 class="mb-3">Diagnosis for {{ farmer_name }} &mdash; {{ stage | capitalize }} Stage &mdash; Season {{ season }}</h5>
+            <p class="text-muted small">Tick everything you observe on the crop. Leave all unticked if it looks healthy.</p>
+            <form method="POST" action="/diagnose/submit">
+                <input type="hidden" name="farmer_name" value="{{ farmer_name }}">
+                <input type="hidden" name="stage" value="{{ stage }}">
+<input type="hidden" name="season" value="{{ season }}">
+                {% for c in criteria %}
+                <div class="form-check mb-2">
+                    <input class="form-check-input" type="checkbox" name="criteria_ids" value="{{ c[0] }}" id="c{{ c[0] }}">
+                    <label class="form-check-label" for="c{{ c[0] }}">
+                        {{ c[1] }}<br><span class="text-muted small">{{ c[2] }}</span>
+                    </label>
+                </div>
+                {% endfor %}
+                <button type="submit" class="btn btn-success w-100 mt-3">Get Recommendation</button>
+            </form>
+        </div>
+    </div>
+</body>
+</html>
+"""
+
+DIAGNOSE_RESULT_PAGE = """
+<!DOCTYPE html>
+<html>
+<head><title>Diagnosis Result</title>""" + HEAD_ASSETS + """</head>
+<body>
+    """ + "{{ navbar_html | safe }}" + """
+    <div class="container">
+        <div class="card p-4 mx-auto" style="max-width: 600px;">
+            <h5 class="mb-3">Diagnosis for {{ farmer_name }} &mdash; {{ stage | capitalize }} Stage</h5>
+
+            {% if status == "normal" %}
+            <div class="alert alert-success">{{ message }}</div>
+
+            {% elif recommendations|length == 1 %}
+            <div class="alert alert-warning">
+                Likely deficiency: <strong>{{ recommendations[0].deficiency_type }}</strong>
+            </div>
+            <div class="alert alert-success text-center fs-5">
+                Recommended fertilizer: <strong>{{ recommendations[0].fertilizer_recommended }}</strong><br>
+                <span class="fs-6">{{ recommendations[0].quantity_kg_per_ha }} kg/ha</span>
+            </div>
+            <p class="text-muted small">{{ recommendations[0].application_notes }}</p>
+{% if recommendations[0].season_notes %}<p class="text-muted small fst-italic">{{ recommendations[0].season_notes }}</p>{% endif %}
+            {% else %}
+            <div class="alert alert-warning">
+                Symptoms point to more than one possible deficiency. Review both options below with an agronomist if unsure.
+            </div>
+            {% for r in recommendations %}
+            <div class="card p-3 mb-2">
+                <strong>{{ r.deficiency_type }} deficiency</strong>
+                <div>Fertilizer: {{ r.fertilizer_recommended }} &mdash; {{ r.quantity_kg_per_ha }} kg/ha</div>
+                <div class="text-muted small">{{ r.application_notes }}</div>
+{% if r.season_notes %}<div class="text-muted small fst-italic">{{ r.season_notes }}</div>{% endif %}
+            </div>
+            {% endfor %}
+            {% endif %}
+
+            <p class="text-center mt-3"><a href="/diagnose">Diagnose another crop</a> | <a href="/">Back to map</a></p>
+        </div>
+    </div>
+</body>
+</html>
+"""
+# ---------- Routes ----------
+
